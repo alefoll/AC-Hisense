@@ -4,13 +4,6 @@
 namespace esphome {
 namespace ac_hi {
 
-// RX[66] bit 7 is not sufficient evidence: normal 26 C OFF status can
-// contain it. Only a powered HEAT state with a primary or setpoint marker
-// is accepted as active frost protection.
-constexpr bool decode_heat8(bool power, bool heat_mode, bool primary, int16_t target_c) {
-  return power && heat_mode && (primary || target_c == 8);
-}
-
 // Allow a slow indoor unit to apply a command. No automatic re-send:
 // repeated action writes can interfere with other presets or IR commands.
 struct AuxiliaryConfirmation {

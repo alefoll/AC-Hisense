@@ -386,7 +386,7 @@ async def to_code(config):
     if (conf := config.get(CONF_VERTICAL_VANE_POSITION)) and config[CONF_SUPPORTS_VERTICAL_SWING]:
         entity = await select.new_select(
             conf,
-            options=["Bottom", "Mid-Bottom", "Middle", "Mid-Top", "Top", "Vertical Swing"],
+            options=["Bottom", "Mid-Bottom", "Middle", "Mid-Top", "Top", "Vertical Swing", "Upper Swing", "Highest"],
         )
         cg.add(var.set_vertical_vane_select(entity))
 

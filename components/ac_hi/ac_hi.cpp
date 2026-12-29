@@ -39,7 +39,6 @@ static void log_kelon168_data(const char *prefix, const Kelon168Data &data) {
 }
 
 static const char *const CUSTOM_PRESET_QUIET = "Quiet";
-static const char *const CUSTOM_PRESET_HEAT_8C = "+8°C";
 static const char *const CUSTOM_FAN_TURBO = "Turbo";
 static const char *const SLEEP_PROGRAM_1 = "Sleep 1 — Hold";
 static const char *const SLEEP_PROGRAM_2 = "Sleep 2 — Standard";
@@ -215,7 +214,7 @@ void ACHIClimate::setup() {
   if (enable_presets_) {
     // Until ProductType is known, expose the complete compatible list. The
     // 0x66/0x40 reply will remove unsupported custom presets and refresh HA.
-    this->set_supported_custom_presets({CUSTOM_PRESET_QUIET, CUSTOM_PRESET_HEAT_8C});
+    this->set_supported_custom_presets({CUSTOM_PRESET_QUIET});
   }
   // Fan Turbo is exposed as a custom fan mode, not as a preset.
   // It only sends raw Wind Mode Code 18 without changing target temperature.
@@ -240,10 +239,9 @@ void ACHIClimate::setup() {
   d_turbo_        = false;
   d_eco_          = false;
   d_quiet_        = false;
-  d_heat_8c_      = false;
   d_led_          = true;
   d_sleep_stage_  = 0;
-  
+
   g_pre_turbo_target_c = d_target_c_;
   g_has_pre_turbo_target = false;
 
@@ -511,7 +509,6 @@ climate::ClimateTraits ACHIClimate::traits() {
   t.set_supported_modes({
     climate::CLIMATE_MODE_OFF,
     climate::CLIMATE_MODE_COOL,
-    climate::CLIMATE_MODE_HEAT,
     climate::CLIMATE_MODE_DRY,
     climate::CLIMATE_MODE_FAN_ONLY,
     // Keep AUTO last so generic climate.turn_on retains the previous COOL
@@ -633,24 +630,18 @@ void ACHIClimate::control(const climate::ClimateCall &call) {
   const bool before_turbo = d_turbo_;
   const bool before_eco = d_eco_;
   const bool before_quiet = d_quiet_;
-  const bool before_heat_8c = d_heat_8c_;
   const bool before_led = d_led_;
   const uint8_t before_sleep_stage = d_sleep_stage_;
 
   if (call.get_mode().has_value()) {
     auto m = *call.get_mode();
-
-    // Selecting another HVAC mode explicitly leaves frost protection. Merely
-    // re-selecting HEAT keeps +8 °C active; Preset=None is its normal off path.
-    if (d_heat_8c_ && m != climate::CLIMATE_MODE_HEAT) {
-      d_heat_8c_ = false;
-      heat_8c_restore_valid_ = false;
-    }
-
-    if (m == climate::CLIMATE_MODE_OFF) {
+    if (m == climate::CLIMATE_MODE_HEAT) {
+      ESP_LOGW(TAG, "Ignoring unsupported HEAT mode");
+    } else {
+      if (m == climate::CLIMATE_MODE_OFF) {
       // Preserve the normal setpoint of the mode being turned off. Temporary
       // Boost/Eco/Sleep targets are intentionally excluded.
-      if (d_power_on_ && !d_turbo_ && !d_eco_ && !d_heat_8c_ && d_sleep_stage_ == 0) {
+      if (d_power_on_ && !d_turbo_ && !d_eco_ && d_sleep_stage_ == 0) {
         remember_target_for_mode_(d_mode_, d_target_c_);
       }
 
@@ -690,7 +681,7 @@ void ACHIClimate::control(const climate::ClimateCall &call) {
       // separately remembered target of COOL or HEAT. An explicitly supplied
       // target temperature in the same ClimateCall is processed below and wins.
       if ((!was_power_on || requested_mode != d_mode_) &&
-          !d_turbo_ && !d_eco_ && !d_heat_8c_ && d_sleep_stage_ == 0) {
+          !d_turbo_ && !d_eco_ && d_sleep_stage_ == 0) {
         if (was_power_on && requested_mode != d_mode_) {
           remember_target_for_mode_(d_mode_, d_target_c_);
         }
@@ -722,8 +713,6 @@ void ACHIClimate::control(const climate::ClimateCall &call) {
         d_turbo_ = false;
         d_eco_ = false;
         d_quiet_ = false;
-        d_heat_8c_ = false;
-        heat_8c_restore_valid_ = false;
         d_fan_turbo_ = false;
         d_fan_ = climate::CLIMATE_FAN_AUTO;
         g_has_pre_turbo_target = false;
@@ -733,20 +722,13 @@ void ACHIClimate::control(const climate::ClimateCall &call) {
       if (memory_mode_enabled_) {
         last_active_mode_ = d_mode_;
       }
-      if (!was_power_on) {
-        // Match remote behavior: powering on restores the front display LED,
-        // but send the display command only if we are actually changing it.
-        if (!d_led_) {
-          d_led_ = true;
-          led_command_pending_ = true;
-        }
-      }
 
       // Retain a real manual QUIET fan speed (Wind Mode Code = 10) when
       // switching between supported HVAC modes. It is independent of the
       // separate Quiet preset flag (Quiet Mode Code = 1).
     }
     changed = true;
+    }  // supported mode
   }
 
   if (call.get_target_temperature().has_value()) {
@@ -757,9 +739,6 @@ void ACHIClimate::control(const climate::ClimateCall &call) {
         // by the indoor unit, but never transmit a user setpoint in AUTO.
         ESP_LOGD(TAG, "Ignoring target-temperature command while SMART/AUTO is active");
       } else {
-        // A manual setpoint means normal heating/cooling, not frost protection.
-        d_heat_8c_ = false;
-        heat_8c_restore_valid_ = false;
         uint8_t c = static_cast<uint8_t>(std::round(t));
         c = std::max<uint8_t>(16, std::min<uint8_t>(30, c));
         d_target_c_ = c;
@@ -785,8 +764,6 @@ void ACHIClimate::control(const climate::ClimateCall &call) {
 
     // An explicit fan command supersedes any pending Sleep rollback snapshot.
     sleep_restore_fan_valid_ = false;
-    d_heat_8c_ = false;
-    heat_8c_restore_valid_ = false;
     d_fan_ = *call.get_fan_mode();
     d_fan_turbo_ = false;
     // Every manual fan speed, including QUIET (raw wind 10 / TX 0x0B), is
@@ -825,7 +802,6 @@ void ACHIClimate::control(const climate::ClimateCall &call) {
     } else {
     bool was_turbo = d_turbo_;
     bool was_eco = d_eco_;
-    bool was_heat_8c = d_heat_8c_;
     const bool was_sleep = before_sleep_stage > 0 || sleep_stage_ > 0;
     const auto fan_before_preset = d_fan_;
     const bool fan_turbo_before_preset = d_fan_turbo_;
@@ -841,10 +817,7 @@ void ACHIClimate::control(const climate::ClimateCall &call) {
 
     d_eco_ = false;
     d_turbo_ = false;
-    d_heat_8c_ = false;
     d_sleep_stage_ = 0;
-    if (p != climate::CLIMATE_PRESET_NONE && was_heat_8c)
-      heat_8c_restore_valid_ = false;
 
     // Leaving Turbo should restore AUTO fan unless a new preset overrides it.
     if (was_turbo && p != climate::CLIMATE_PRESET_BOOST) {
@@ -862,12 +835,6 @@ void ACHIClimate::control(const climate::ClimateCall &call) {
       d_turbo_ = false;
       d_sleep_stage_ = 0;
       d_fan_turbo_ = false;
-
-      // Match the behavior observed when ECO is enabled from the remote:
-      // target temperature becomes 24°C and fan becomes QUIET.
-      d_target_c_ = 24;
-      d_fan_ = climate::CLIMATE_FAN_QUIET;
-      d_quiet_ = false;
     } else if (p == climate::CLIMATE_PRESET_BOOST) {
       if (!was_turbo) {
         g_pre_turbo_target_c = d_target_c_;
@@ -877,13 +844,8 @@ void ACHIClimate::control(const climate::ClimateCall &call) {
       d_turbo_ = true;
       d_fan_turbo_ = false;
       d_quiet_ = false;
-      if (d_mode_ == climate::CLIMATE_MODE_HEAT) {
-        d_target_c_ = 30;
-        d_fan_ = climate::CLIMATE_FAN_AUTO;
-      } else {
-        d_target_c_ = 16;
-        d_fan_ = climate::CLIMATE_FAN_HIGH;
-      }
+      d_target_c_ = 16;
+      d_fan_ = climate::CLIMATE_FAN_HIGH;
     } else if (p == climate::CLIMATE_PRESET_SLEEP) {
       // Request the first Sleep program without changing the set temperature.
       // The UI does not treat this desired value as active Sleep: only a
@@ -925,22 +887,6 @@ void ACHIClimate::control(const climate::ClimateCall &call) {
         g_has_pre_eco_state = false;
       }
 
-      if (was_heat_8c && heat_8c_restore_valid_) {
-        d_power_on_ = heat_8c_restore_power_;
-        d_mode_ = heat_8c_restore_mode_;
-        d_target_c_ = heat_8c_restore_target_c_;
-        d_fan_ = heat_8c_restore_fan_;
-        d_fan_turbo_ = heat_8c_restore_fan_turbo_;
-        heat_8c_restore_valid_ = false;
-        if (memory_mode_enabled_ && d_power_on_ && d_mode_ != climate::CLIMATE_MODE_OFF)
-          last_active_mode_ = d_mode_;
-        ESP_LOGD(TAG, "+8°C disabled: restored power=%s mode=%s target=%u°C fan=%s",
-                 d_power_on_ ? "ON" : "OFF",
-                 LOG_STR_ARG(climate::climate_mode_to_string(d_mode_)),
-                 (unsigned) d_target_c_,
-                 LOG_STR_ARG(climate::climate_fan_mode_to_string(d_fan_)));
-      }
-
       // Clearing the Quiet preset must not silently turn an independently
       // selected QUIET fan speed back into AUTO.
       d_quiet_ = false;
@@ -954,52 +900,13 @@ void ACHIClimate::control(const climate::ClimateCall &call) {
 
   auto custom = call.get_custom_preset();
   if (!custom.empty()) {
-    if (custom == CUSTOM_PRESET_HEAT_8C) {
-      const bool heat8_supported = !capabilities_.valid || capabilities_.heat_8c || capabilities_.enable_8heat;
-      if (!heat8_supported) {
-        ESP_LOGW(TAG, "Ignoring unsupported +8°C preset (ProductType 8heat=0 enable_8heat=0)");
-      } else {
-      if (!d_heat_8c_) {
-        heat_8c_restore_valid_ = true;
-        heat_8c_restore_power_ = d_power_on_;
-        heat_8c_restore_mode_ = d_mode_;
-        heat_8c_restore_target_c_ = d_target_c_;
-        heat_8c_restore_fan_ = d_fan_;
-        heat_8c_restore_fan_turbo_ = d_fan_turbo_;
-      }
-
-      const bool was_off = !d_power_on_;
-      d_power_on_ = true;
-      d_mode_ = climate::CLIMATE_MODE_HEAT;
-      d_heat_8c_ = true;
-      d_turbo_ = false;
-      d_eco_ = false;
-      d_quiet_ = false;
-      d_sleep_stage_ = 0;
-      d_fan_turbo_ = false;
-      d_fan_ = climate::CLIMATE_FAN_AUTO;
-      sleep_restore_fan_valid_ = false;
-
-      if (was_off && !d_led_) {
-        d_led_ = true;
-        led_command_pending_ = true;
-      }
-      if (memory_mode_enabled_) last_active_mode_ = climate::CLIMATE_MODE_HEAT;
-
-      ESP_LOGD(TAG,
-               "+8°C requested: HEAT frost protection, command byte[37]=0x03; normal target %u°C preserved",
-               (unsigned) d_target_c_);
-      changed = true;
-      }  // heat8_supported
-    } else if (custom == CUSTOM_PRESET_QUIET) {
+    if (custom == CUSTOM_PRESET_QUIET) {
       if (d_mode_ == climate::CLIMATE_MODE_AUTO) {
         ESP_LOGD(TAG, "Ignoring Quiet preset while SMART/AUTO is active");
       } else if (capabilities_.valid && !capabilities_.fan_mute) {
         ESP_LOGW(TAG, "Ignoring unsupported Quiet preset (ProductType fan_mute=0)");
       } else {
       sleep_restore_fan_valid_ = false;
-      d_heat_8c_ = false;
-      heat_8c_restore_valid_ = false;
       d_quiet_ = true;
       d_turbo_ = false;
       d_eco_ = false;
@@ -1024,8 +931,6 @@ void ACHIClimate::control(const climate::ClimateCall &call) {
     } else if (custom_fan == CUSTOM_FAN_TURBO) {
       sleep_fan_override_pending_ = (sleep_stage_ > 0 || d_sleep_stage_ > 0);
       sleep_restore_fan_valid_ = false;
-      d_heat_8c_ = false;
-      heat_8c_restore_valid_ = false;
       // Fan Turbo is independent from the BOOST preset: keep the current
       // temperature and mode, but send raw Wind Mode Code 18.
       d_fan_turbo_ = true;
@@ -1089,8 +994,6 @@ void ACHIClimate::control(const climate::ClimateCall &call) {
     changed_fields |= CMD_FIELD_TURBO_ECO;
   if (d_quiet_ != before_quiet)
     changed_fields |= CMD_FIELD_QUIET;
-  if (d_heat_8c_ != before_heat_8c)
-    changed_fields |= CMD_FIELD_HEAT_8C;
   if (d_led_ != before_led || led_command_pending_)
     changed_fields |= CMD_FIELD_LED;
   if (d_sleep_stage_ != before_sleep_stage)
@@ -1111,12 +1014,11 @@ void ACHIClimate::control(const climate::ClimateCall &call) {
 
   // Publish optimistically
   this->mode = d_power_on_ ? d_mode_ : climate::CLIMATE_MODE_OFF;
-  this->target_temperature = d_heat_8c_ ? 8 : d_target_c_;
+  this->target_temperature = d_target_c_;
   publish_fan_state_(d_fan_turbo_, d_fan_);
   this->swing_mode = d_swing_;
   if (enable_presets_) {
-    if (d_heat_8c_ && (!capabilities_.valid || capabilities_.heat_8c || capabilities_.enable_8heat)) this->set_custom_preset_(CUSTOM_PRESET_HEAT_8C);
-    else if (d_turbo_) this->set_preset_(climate::CLIMATE_PRESET_BOOST);
+    if (d_turbo_) this->set_preset_(climate::CLIMATE_PRESET_BOOST);
     else if (d_eco_ && (!capabilities_.valid || capabilities_.power_save)) this->set_preset_(climate::CLIMATE_PRESET_ECO);
     else if (sleep_stage_ > 0) this->set_preset_(climate::CLIMATE_PRESET_SLEEP);
     else if (d_quiet_ && (!capabilities_.valid || capabilities_.fan_mute)) this->set_custom_preset_(CUSTOM_PRESET_QUIET);
@@ -1189,6 +1091,9 @@ void ACHIClimate::build_tx_from_pending_fields_(uint16_t fields) {
       if (supports_horizontal_swing_)
         tx_bytes_[IDX_TX_VANE_HORIZONTAL] = desired_horizontal_vane_code_ * 2 + 1;
     } else {
+      if (supports_vertical_swing_)
+        tx_bytes_[IDX_TX_VANE_VERTICAL] =
+            v ? 0x01 : encode_vertical_vane(last_fixed_vertical_vane_code_);
       tx_bytes_[IDX_TX_SWING] =
           (supports_vertical_swing_ ? (v ? TxValues::UPDOWN_ON : TxValues::UPDOWN_OFF) : 0) +
           (supports_horizontal_swing_ ? (h ? TxValues::LEFTRIGHT_ON : TxValues::LEFTRIGHT_OFF) : 0);
@@ -1214,13 +1119,6 @@ void ACHIClimate::build_tx_from_pending_fields_(uint16_t fields) {
   if (fields & CMD_FIELD_QUIET)
     tx_bytes_[IDX_TX_QUIET] = d_quiet_ ? TxValues::QUIET_ON : TxValues::QUIET_OFF;
 
-  if (fields & CMD_FIELD_HEAT_8C) {
-    // t_8heat occupies bits 0..1 of command byte 37. Use OR so future
-    // companion controls in the upper bits of this packed byte are preserved.
-    tx_bytes_[IDX_TX_HEAT_8C] |= d_heat_8c_ ? TxValues::HEAT_8C_ON
-                                            : TxValues::HEAT_8C_OFF;
-  }
-
   // Display is also action-style. Send it when explicitly changed, or append
   // LED_OFF once to an ordinary user command while the desired display is off.
   // A confirmed Sleep program temporarily reports the panel as OFF even when it
@@ -1232,8 +1130,7 @@ void ACHIClimate::build_tx_from_pending_fields_(uint16_t fields) {
       (fields & CMD_FIELD_SLEEP);
   const bool sleep_temporarily_owns_led =
       sleep_session && (!sleep_restore_led_valid_ || sleep_restore_led_);
-  const bool append_led_off =
-      user_command_next_write_ && !d_led_ && !sleep_temporarily_owns_led;
+  const bool append_led_off = false;
   if ((fields & CMD_FIELD_LED) || append_led_off)
     tx_bytes_[IDX_TX_LED] = d_led_ ? TxValues::LED_ON : TxValues::LED_OFF;
 }
@@ -1258,15 +1155,10 @@ void ACHIClimate::queue_retry_fields_from_state_() {
     if (d_mode_ != climate::CLIMATE_MODE_AUTO && d_mode_ != climate::CLIMATE_MODE_DRY &&
         !sleep_owns_fan && (d_fan_ != fan_ || d_fan_turbo_ != fan_turbo_))
       pending_command_fields_ |= CMD_FIELD_WIND;
-    // Discrete vane commands have their own bounded status confirmation.
-    if (!(capabilities_.valid && capabilities_.swing_dir_8) && d_swing_ != swing_)
-      pending_command_fields_ |= CMD_FIELD_SWING;
     if (d_turbo_ != turbo_ || d_eco_ != eco_)
       pending_command_fields_ |= CMD_FIELD_TURBO_ECO;
     if (d_quiet_ != quiet_)
       pending_command_fields_ |= CMD_FIELD_QUIET;
-    if (d_heat_8c_ != heat_8c_)
-      pending_command_fields_ |= CMD_FIELD_HEAT_8C;
   }
 }
 
@@ -1393,12 +1285,12 @@ void ACHIClimate::send_write_changes_() {
   apply_device_address_(tx_bytes_);
   calc_and_patch_crc_(tx_bytes_);
   ESP_LOGD(TAG,
-           "Sending neutral one-shot write (0x65): fields=0x%03X wind[16]=0x%02X sleep[17]=0x%02X power_mode[18]=0x%02X temp[19]=0x%02X swing[32]=0x%02X features[33]=0x%02X quiet[35]=0x%02X led[36]=0x%02X heat8[37]=0x%02X beep[23]=0x%02X",
+           "Sending neutral one-shot write (0x65): fields=0x%03X wind[16]=0x%02X sleep[17]=0x%02X power_mode[18]=0x%02X temp[19]=0x%02X swing[32]=0x%02X features[33]=0x%02X quiet[35]=0x%02X led[36]=0x%02X beep[23]=0x%02X",
            (unsigned) fields, tx_bytes_[IDX_WIND], tx_bytes_[IDX_SLEEP],
            tx_bytes_[IDX_POWER_MODE], tx_bytes_[IDX_SET_TEMP],
            tx_bytes_[IDX_TX_SWING], tx_bytes_[IDX_TX_TURBO_ECO],
            tx_bytes_[IDX_TX_QUIET], tx_bytes_[IDX_TX_LED],
-           tx_bytes_[IDX_TX_HEAT_8C], tx_bytes_[IDX_TX_BEEP]);
+           tx_bytes_[IDX_TX_BEEP]);
   if (fields & (CMD_FIELD_SWING | CMD_FIELD_VANE_VERTICAL | CMD_FIELD_VANE_HORIZONTAL | CMD_FIELD_PURIFY)) {
     ESP_LOGD(TAG, "Extended controls: len=%u vertical[31]=0x%02X purify[34]=0x%02X horizontal[47]=0x%02X",
              (unsigned) tx_bytes_.size(), tx_bytes_[31], tx_bytes_[34],
@@ -1860,7 +1752,7 @@ bool ACHIClimate::extract_next_frame_(std::vector<uint8_t> &frame) {
           }
 
           ESP_LOGW(TAG,
-                   "Frame length mismatch after unstuffing: declared=%u logical=%u wire=%u", 
+                   "Frame length mismatch after unstuffing: declared=%u logical=%u wire=%u",
                    (unsigned) expected_logical_size, (unsigned) frame.size(),
                    (unsigned) (wire_pos - frame_start));
           invalid = true;
@@ -2015,18 +1907,16 @@ void ACHIClimate::parse_capabilities_102_64_(const std::vector<uint8_t> &b) {
   caps.purify = (b[23] & 0x08) != 0;
   caps.fan_mute = (b[24] & 0x40) != 0;
   caps.infinite_fan = (b[25] & 0x08) != 0;
-  caps.heat_8c = (b[26] & 0x80) != 0;
   caps.swing_follow = (b[26] & 0x02) != 0;
   caps.power_display = static_cast<uint8_t>((b[27] >> 6) & 0x03);
   caps.ai = (b[28] & 0x40) != 0;
-  caps.swing_dir_8 = (b[28] & 0x10) != 0;
+  caps.swing_dir_8 = true;
   caps.humidity = (b[32] & 0x01) != 0;
   caps.demand_response = static_cast<uint8_t>(b[35] & 0x03);
   caps.ext_valid = b.size() > 39;
   if (caps.ext_valid) {
     caps.trans_102_64 = (b[38] & 0x08) != 0;
     caps.q_display = (b[39] & 0x40) != 0;
-    caps.enable_8heat = (b[39] & 0x04) != 0;
   }
   caps.reply_len = static_cast<uint8_t>(std::min<size_t>(b.size(), 255));
   caps.valid = true;
@@ -2034,34 +1924,34 @@ void ACHIClimate::parse_capabilities_102_64_(const std::vector<uint8_t> &b) {
   apply_capability_availability_();
 
   ESP_LOGI(TAG,
-           "Capabilities 0x66/0x40 parsed (%uB): heat=%u eco=%u quiet=%u 8heat=%u "
+           "Capabilities 0x66/0x40 parsed (%uB): heat=%u eco=%u quiet=%u "
            "humidity=%u purify=%u ai=%u infinite_fan=%u",
            (unsigned) caps.reply_len, caps.cool_heat, caps.power_save, caps.fan_mute,
-           caps.heat_8c, caps.humidity, caps.purify, caps.ai, caps.infinite_fan);
+           caps.humidity, caps.purify, caps.ai, caps.infinite_fan);
   ESP_LOGI(TAG,
            "Capabilities: swing8=%u follow=%u display=%u demand=%u ext=%u "
-           "q_display=%u enable_8heat=%u trans_102_64=%u",
+           "q_display=%u trans_102_64=%u",
            caps.swing_dir_8, caps.swing_follow, (unsigned) caps.power_display,
            (unsigned) caps.demand_response, caps.ext_valid, caps.q_display,
-           caps.enable_8heat, caps.trans_102_64);
+           caps.trans_102_64);
 
 #ifdef USE_TEXT_SENSOR
   char summary[256];
   if (caps.ext_valid) {
     snprintf(summary, sizeof(summary),
-             "heat=%u eco=%u quiet=%u 8C=%u humidity=%u purify=%u ai=%u "
+             "heat=%u eco=%u quiet=%u humidity=%u purify=%u ai=%u "
              "fan_inf=%u swing8=%u follow=%u display=%u q_display=%u "
-             "demand=%u enable8=%u profile199=%u len=%u",
-             caps.cool_heat, caps.power_save, caps.fan_mute, caps.heat_8c,
+             "demand=%u profile199=%u len=%u",
+             caps.cool_heat, caps.power_save, caps.fan_mute,
              caps.humidity, caps.purify, caps.ai, caps.infinite_fan,
              caps.swing_dir_8, caps.swing_follow, (unsigned) caps.power_display,
-             caps.q_display, (unsigned) caps.demand_response, caps.enable_8heat,
+             caps.q_display, (unsigned) caps.demand_response,
              caps.trans_102_64, (unsigned) caps.reply_len);
   } else {
     snprintf(summary, sizeof(summary),
-             "heat=%u eco=%u quiet=%u 8C=%u humidity=%u purify=%u ai=%u "
+             "heat=%u eco=%u quiet=%u humidity=%u purify=%u ai=%u "
              "fan_inf=%u swing8=%u follow=%u display=%u demand=%u ext=unknown len=%u",
-             caps.cool_heat, caps.power_save, caps.fan_mute, caps.heat_8c,
+             caps.cool_heat, caps.power_save, caps.fan_mute,
              caps.humidity, caps.purify, caps.ai, caps.infinite_fan,
              caps.swing_dir_8, caps.swing_follow, (unsigned) caps.power_display,
              (unsigned) caps.demand_response, (unsigned) caps.reply_len);
@@ -2074,7 +1964,6 @@ void ACHIClimate::apply_capability_availability_() {
   if (!capabilities_.valid) return;
 
   const bool quiet_supported = capabilities_.fan_mute;
-  const bool heat8_supported = capabilities_.heat_8c || capabilities_.enable_8heat;
 
   if (enable_presets_) {
     // Replacing the custom-preset vector can invalidate the active pointer, so
@@ -2082,12 +1971,9 @@ void ACHIClimate::apply_capability_availability_() {
     this->clear_custom_preset_();
     std::vector<const char *> custom_presets;
     if (quiet_supported) custom_presets.push_back(CUSTOM_PRESET_QUIET);
-    if (heat8_supported) custom_presets.push_back(CUSTOM_PRESET_HEAT_8C);
     this->set_supported_custom_presets(custom_presets);
 
-    if (heat_8c_ && heat8_supported) {
-      this->set_custom_preset_(CUSTOM_PRESET_HEAT_8C);
-    } else if (quiet_ && quiet_supported && sleep_stage_ == 0) {
+    if (quiet_ && quiet_supported && sleep_stage_ == 0) {
       this->set_custom_preset_(CUSTOM_PRESET_QUIET);
     }
   }
@@ -2104,7 +1990,7 @@ void ACHIClimate::apply_capability_availability_() {
 #endif
 
   const bool preset_list_changed =
-      !capabilities_.power_save || !quiet_supported || !heat8_supported;
+      !capabilities_.power_save || !quiet_supported;
 #ifdef USE_API
   if (preset_list_changed) {
     capability_api_refresh_pending_ = true;
@@ -2489,29 +2375,7 @@ void ACHIClimate::parse_status_102_(const std::vector<uint8_t> &b, bool from_wri
       ? static_cast<int16_t>(fahrenheit_to_celsius_(raw_current_wire))
       : static_cast<int16_t>(raw_current_wire);
 
-  // 8 °C frost-protection mode. In Fahrenheit the same special target is
-  // reported as 46 °F, which decodes back to 8 °C before this check.
-  const bool heat_8c_primary = b.size() > IDX_RX_HEAT_8C + 4 &&
-                               (b[IDX_RX_HEAT_8C] & 0x01) != 0;
-  const bool heat_8c_companion = b.size() > IDX_RX_HEAT_8C_COMPANION + 4 &&
-                                 (b[IDX_RX_HEAT_8C_COMPANION] & 0x80) != 0;
-  const bool heat_8c_target_marker = power_on_ &&
-                                     mode_ == climate::CLIMATE_MODE_HEAT &&
-                                     decoded_target_c == 8;
-  const bool heat_mode = mode_ == climate::CLIMATE_MODE_HEAT;
-  const bool heat8_field_present = b.size() > IDX_RX_HEAT_8C + 4;
-  // Short write snapshots cannot clear an already confirmed preset.
-  heat_8c_ = decode_heat8(power_on_, heat_mode,
-                         heat_8c_primary || (from_write_ack && !heat8_field_present && heat_8c_),
-                         decoded_target_c);
-  if (heat_8c_companion && !heat_8c_) {
-    ESP_LOGV(TAG, "Ignoring standalone +8C companion RX[66] bit 7");
-  }
-  if (heat_8c_) {
-    // Keep the remembered normal HEAT target internally and publish the logical
-    // +8 °C target through the preset instead of poisoning temperature memory.
-    target_c_ = target_for_mode_(climate::CLIMATE_MODE_HEAT, d_target_c_);
-  } else if (decoded_target_c >= 16 && decoded_target_c <= 30) {
+  if (decoded_target_c >= 16 && decoded_target_c <= 30) {
     target_c_ = static_cast<uint8_t>(decoded_target_c);
   } else {
     ESP_LOGW(TAG, "Ignoring invalid setpoint %u °%c (decoded %d °C)",
@@ -2620,6 +2484,7 @@ void ACHIClimate::parse_status_102_(const std::vector<uint8_t> &b, bool from_wri
   // motor bits. In particular, 0x0E is a fixed upper position; 0x00 is SWEEP.
   bool updown = (features & UPDOWN_MASK) != 0;
   bool leftright = (features & LEFTRIGHT_MASK) != 0;
+  updown = b[IDX_RX_VANE_VERTICAL] == 0x00;
   if (capabilities_.valid && capabilities_.swing_dir_8) {
     if (!from_write_ack) {
       const uint8_t v = b[IDX_RX_VANE_VERTICAL];
@@ -2901,9 +2766,7 @@ void ACHIClimate::parse_status_102_(const std::vector<uint8_t> &b, bool from_wri
   // The OFF status of this indoor unit reports 26°C as a service/default value.
   // Keep the user-facing setpoint sensor aligned with the remembered COOL/HEAT
   // target instead of exposing that transient value.
-  const uint8_t published_setpoint = heat_8c_
-      ? 8
-      : (power_on_ ? target_c_ : target_for_mode_(mode_, d_target_c_));
+  const uint8_t published_setpoint = power_on_ ? target_c_ : target_for_mode_(mode_, d_target_c_);
   publish_sensor_if_changed_(set_temp_sensor_, published_setpoint);
   publish_sensor_if_changed_(room_temp_sensor_, current_temperature);
   // Electrical data carried by the long (150-byte) status frame of some indoor units:
@@ -2964,7 +2827,7 @@ void ACHIClimate::parse_status_102_(const std::vector<uint8_t> &b, bool from_wri
 #endif
 
   ESP_LOGD(TAG,
-           "Parsed: power=%s, mode=%s (raw_mode=%u), action=%s, fan=%s (wind=%u quiet_preset=%u), swing=%s, target=%u°C, unit=%c, heat8=%s (status77=0x%02X status66=0x%02X raw_target=%u%c target_marker=%s), current=%.1f°C, outdoor=%d°C, "
+           "Parsed: power=%s, mode=%s (raw_mode=%u), action=%s, fan=%s (wind=%u quiet_preset=%u), swing=%s, target=%u°C, unit=%c (raw_target=%u%c), current=%.1f°C, outdoor=%d°C, "
            "compressor_actual=%uHz, compressor_set=%uHz, compressor_command=%uHz, discharge=%d°C, condenser=%d°C",
            power_on_ ? "ON" : "OFF",
            LOG_STR_ARG(climate::climate_mode_to_string(mode_)),
@@ -2973,10 +2836,8 @@ void ACHIClimate::parse_status_102_(const std::vector<uint8_t> &b, bool from_wri
            LOG_STR_ARG(climate::climate_fan_mode_to_string(fan_)),
            (unsigned) raw_wind, quiet_ ? 1u : 0u,
            LOG_STR_ARG(climate::climate_swing_mode_to_string(swing_)),
-           (unsigned) (heat_8c_ ? 8 : target_c_), temp_unit_f_ ? 'F' : 'C', heat_8c_ ? "ON" : "OFF",
-           b.size() > IDX_RX_HEAT_8C + 4 ? b[IDX_RX_HEAT_8C] : 0,
-           b.size() > IDX_RX_HEAT_8C_COMPANION + 4 ? b[IDX_RX_HEAT_8C_COMPANION] : 0,
-           (unsigned) raw_target_wire, temp_unit_f_ ? 'F' : 'C', heat_8c_target_marker ? "YES" : "NO", current_temperature,
+           (unsigned) target_c_, temp_unit_f_ ? 'F' : 'C',
+           (unsigned) raw_target_wire, temp_unit_f_ ? 'F' : 'C', current_temperature,
            static_cast<int8_t>(b[IDX_OUTDOOR_TEMP]),
            b[IDX_COMP_FREQ_ACTUAL], b[IDX_COMP_FREQ_SET], b[IDX_COMP_FREQ_COMMAND],
            static_cast<int8_t>(b[IDX_COMPRESSOR_DISCHARGE_TEMP]),
@@ -3058,7 +2919,6 @@ void ACHIClimate::publish_gated_state_() {
     bool out_turbo = turbo_;
     bool out_eco = eco_;
     bool out_quiet = quiet_;
-    bool out_heat_8c = heat_8c_;
     uint8_t out_sleep_stage = sleep_stage_;
     auto out_fan = fan_;
     bool out_fan_turbo = fan_turbo_;
@@ -3103,13 +2963,11 @@ void ACHIClimate::publish_gated_state_() {
     // Learn normal COOL/HEAT setpoints only while the unit is powered on.
     // When this model is OFF it reports a service/default value of 26°C in
     // COOL, which must never overwrite the last real cooling setpoint.
-    if (power_on_ && !out_turbo && !out_eco && !out_heat_8c && out_sleep_stage == 0) {
+    if (power_on_ && !out_turbo && !out_eco && out_sleep_stage == 0) {
       remember_target_for_mode_(mode_, target_c_);
     }
 
-    const uint8_t published_target = out_heat_8c
-        ? 8
-        : (power_on_ ? target_c_ : target_for_mode_(mode_, d_target_c_));
+    const uint8_t published_target = power_on_ ? target_c_ : target_for_mode_(mode_, d_target_c_);
 
     this->mode = power_on_ ? mode_ : climate::CLIMATE_MODE_OFF;
     this->target_temperature = published_target;
@@ -3121,8 +2979,7 @@ void ACHIClimate::publish_gated_state_() {
     publish_fan_state_(out_fan_turbo || boost_uses_turbo_fan, out_fan);
     this->swing_mode = swing_;
     if (enable_presets_) {
-      if (out_heat_8c && (!capabilities_.valid || capabilities_.heat_8c || capabilities_.enable_8heat)) this->set_custom_preset_(CUSTOM_PRESET_HEAT_8C);
-      else if (out_turbo) this->set_preset_(climate::CLIMATE_PRESET_BOOST);
+      if (out_turbo) this->set_preset_(climate::CLIMATE_PRESET_BOOST);
       else if (out_eco && (!capabilities_.valid || capabilities_.power_save)) this->set_preset_(climate::CLIMATE_PRESET_ECO);
       else if (out_sleep_stage > 0) this->set_preset_(climate::CLIMATE_PRESET_SLEEP);
       else if (out_quiet && (!capabilities_.valid || capabilities_.fan_mute)) this->set_custom_preset_(CUSTOM_PRESET_QUIET);
@@ -3133,16 +2990,13 @@ void ACHIClimate::publish_gated_state_() {
     // remote/HA changes to clear them when the indirect state no longer matches.
     d_power_on_    = power_on_;
     d_mode_        = mode_;
-    // +8 °C is an action-style frost mode, not a normal setpoint. Preserve the
-    // last normal HEAT target so Preset=None can return to it.
-    if (!out_heat_8c) d_target_c_ = published_target;
+    d_target_c_    = published_target;
     d_fan_         = (mode_ == climate::CLIMATE_MODE_DRY) ? climate::CLIMATE_FAN_AUTO : out_fan;
     d_fan_turbo_   = (mode_ != climate::CLIMATE_MODE_DRY) && out_fan_turbo;
     d_swing_       = swing_;
     d_eco_         = out_eco;
     d_turbo_       = out_turbo;
     d_quiet_       = out_quiet;
-    d_heat_8c_     = out_heat_8c;
     if (!(sleep_led_restore_pending_ && !led_))
       d_led_ = led_;
     d_sleep_stage_ = out_sleep_stage;
@@ -3152,7 +3006,7 @@ void ACHIClimate::publish_gated_state_() {
     // authoritative for the fan unless the user explicitly requested another
     // fan mode; therefore show the real QUIET fan instead of stale desired AUTO.
     this->mode = d_power_on_ ? d_mode_ : climate::CLIMATE_MODE_OFF;
-    this->target_temperature = d_heat_8c_ ? 8 : d_target_c_;
+    this->target_temperature = d_target_c_;
     if (d_turbo_) {
       // Show the expected fan state immediately while BOOST is being confirmed:
       // Turbo airflow in COOL, but AUTO airflow in HEAT.
@@ -3164,8 +3018,7 @@ void ACHIClimate::publish_gated_state_() {
     }
     this->swing_mode = d_swing_;
     if (enable_presets_) {
-      if (d_heat_8c_ && (!capabilities_.valid || capabilities_.heat_8c || capabilities_.enable_8heat)) this->set_custom_preset_(CUSTOM_PRESET_HEAT_8C);
-      else if (d_turbo_) this->set_preset_(climate::CLIMATE_PRESET_BOOST);
+      if (d_turbo_) this->set_preset_(climate::CLIMATE_PRESET_BOOST);
       else if (d_eco_ && (!capabilities_.valid || capabilities_.power_save)) this->set_preset_(climate::CLIMATE_PRESET_ECO);
       else if (sleep_stage_ > 0) this->set_preset_(climate::CLIMATE_PRESET_SLEEP);
       else if (d_quiet_ && (!capabilities_.valid || capabilities_.fan_mute)) this->set_custom_preset_(CUSTOM_PRESET_QUIET);
@@ -3238,9 +3091,9 @@ void ACHIClimate::set_vertical_vane_position(const std::string &value) {
     publish_vane_and_purify_state_();
     return;
   }
-  // 0x0E is a receive-side alias for Top, not a separate select option.
   for (uint8_t code : {VERTICAL_SWING_CODE, uint8_t(0x04), uint8_t(0x06),
-                       uint8_t(0x08), uint8_t(0x0A), uint8_t(0x0C)}) {
+                     uint8_t(0x08), uint8_t(0x0A), uint8_t(0x0C),
+                     uint8_t(0x02), uint8_t(0x0E)}) {
     if (value != vertical_vane_option(code)) continue;
     desired_vertical_vane_code_ = code;
     const bool v = vertical_vane_is_swing(code);
@@ -3323,7 +3176,7 @@ void ACHIClimate::maybe_force_to_target_() {
 uint32_t ACHIClimate::compute_control_signature_(bool power, climate::ClimateMode mode,
                                                  climate::ClimateFanMode fan, bool fan_turbo,
                                                  climate::ClimateSwingMode swing,
-                                                 bool eco, bool turbo, bool quiet, bool heat_8c, bool led,
+                                                 bool eco, bool turbo, bool quiet, bool led,
                                                  uint8_t sleep_stage, uint8_t target_c) const {
   // In OFF state many indoor units keep reporting the last active mode while power is already off.
   // Normalize non-power fields so we do not get stuck in an endless enforce/write loop.
@@ -3338,7 +3191,6 @@ uint32_t ACHIClimate::compute_control_signature_(bool power, climate::ClimateMod
     eco = false;
     turbo = false;
     quiet = false;
-    heat_8c = false;
     led = true;
     sleep_stage = 0;
     target_c = 24;
@@ -3361,21 +3213,6 @@ uint32_t ACHIClimate::compute_control_signature_(bool power, climate::ClimateMod
   }
   swing = normalize_swing_(swing);
 
-  // +8 °C is an action-style HEAT sub-mode. Its reported internal setpoint and
-  // fan may differ by model, so normalize them while retaining the dedicated
-  // status bit as the convergence key.
-  if (heat_8c) {
-    power = true;
-    mode = climate::CLIMATE_MODE_HEAT;
-    fan = climate::CLIMATE_FAN_AUTO;
-    fan_turbo = false;
-    eco = false;
-    turbo = false;
-    quiet = false;
-    sleep_stage = 0;
-    target_c = 8;
-  }
-
   // The display/LED byte behaves like an action, not a stable climate field.
   // Ignore it for convergence even when the optional LED switch exists. This
   // prevents a climate command that temporarily wakes the display from causing
@@ -3396,7 +3233,6 @@ uint32_t ACHIClimate::compute_control_signature_(bool power, climate::ClimateMod
   mix(eco ? 1u : 0u);
   mix(turbo ? 1u : 0u);
   mix(quiet ? 1u : 0u);
-  mix(heat_8c ? 1u : 0u);
   mix(led ? 1u : 0u);
   mix(static_cast<uint32_t>(sleep_stage & 0x0Fu));
   mix(static_cast<uint32_t>(std::max<uint8_t>(16, std::min<uint8_t>(30, target_c))));
@@ -3405,7 +3241,7 @@ uint32_t ACHIClimate::compute_control_signature_(bool power, climate::ClimateMod
 
 void ACHIClimate::recalc_desired_sig_() {
   desired_sig_ = compute_control_signature_(d_power_on_, d_mode_, d_fan_, d_fan_turbo_, d_swing_,
-                                            d_eco_, d_turbo_, d_quiet_, d_heat_8c_, d_led_,
+                                            d_eco_, d_turbo_, d_quiet_, d_led_,
                                             d_sleep_stage_, d_target_c_);
 }
 
@@ -3413,7 +3249,6 @@ void ACHIClimate::recalc_actual_sig_() {
   bool effective_eco = eco_;
   bool effective_turbo = turbo_;
   bool effective_quiet = quiet_;
-  bool effective_heat_8c = heat_8c_;
   uint8_t effective_sleep_stage = sleep_stage_;
   auto effective_fan = fan_;
   bool effective_fan_turbo = fan_turbo_;
@@ -3440,14 +3275,12 @@ void ACHIClimate::recalc_actual_sig_() {
       effective_eco = false;
       effective_quiet = false;
       effective_sleep_stage = 0;
-      effective_heat_8c = false;
       effective_fan = d_fan_;
     } else if (d_turbo_ && target_c_ == d_target_c_) {
       effective_turbo = true;
       effective_eco = false;
       effective_quiet = false;
       effective_sleep_stage = 0;
-      effective_heat_8c = false;
       effective_fan_turbo = false;
       effective_fan = d_fan_;
     } else if (d_eco_ && target_c_ == d_target_c_ && fan_ == climate::CLIMATE_FAN_QUIET) {
@@ -3455,7 +3288,6 @@ void ACHIClimate::recalc_actual_sig_() {
       effective_turbo = false;
       effective_quiet = false;
       effective_sleep_stage = 0;
-      effective_heat_8c = false;
       effective_fan_turbo = false;
       effective_fan = d_fan_;
 
@@ -3464,7 +3296,6 @@ void ACHIClimate::recalc_actual_sig_() {
       effective_eco = false;
       effective_turbo = false;
       effective_sleep_stage = 0;
-      effective_heat_8c = false;
       effective_fan_turbo = false;
       effective_fan = d_fan_;
     }
@@ -3472,7 +3303,7 @@ void ACHIClimate::recalc_actual_sig_() {
 
   actual_sig_ = compute_control_signature_(power_on_, mode_, effective_fan, effective_fan_turbo, swing_,
                                            effective_eco, effective_turbo, effective_quiet,
-                                           effective_heat_8c, led_, effective_sleep_stage, target_c_);
+                                           led_, effective_sleep_stage, target_c_);
 }
 
 // ---- External LED control ----

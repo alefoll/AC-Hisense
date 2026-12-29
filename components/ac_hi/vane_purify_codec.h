@@ -13,22 +13,23 @@ constexpr uint8_t VERTICAL_SWING_CODE = 0x00;
 inline const char *vertical_vane_option(uint8_t code) {
   switch (code) {
     case VERTICAL_SWING_CODE: return "Vertical Swing";
+    case 0x02: return "Upper Swing";
     case 0x04: return "Bottom";
     case 0x06: return "Mid-Bottom";
     case 0x08: return "Middle";
     case 0x0A: return "Mid-Top";
-    case 0x0C:
-    case 0x0E: return "Top";
+    case 0x0C: return "Top";
+    case 0x0E: return "Highest";
     default: return nullptr;
   }
 }
 
 constexpr bool vertical_vane_is_swing(uint8_t code) {
-  return code == VERTICAL_SWING_CODE;
+  return code == VERTICAL_SWING_CODE || code == 0x02;
 }
 
 constexpr uint8_t canonical_vertical_vane(uint8_t code) {
-  return code == 0x0E ? 0x0C : code;
+  return code;
 }
 
 constexpr uint8_t encode_vertical_vane(uint8_t code) {
